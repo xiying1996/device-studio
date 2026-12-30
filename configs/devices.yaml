@@ -1,0 +1,75 @@
+# Example configuration. Every device here is fictional and backed by the
+# local mock driver; no real host, credential or vendor protocol is present.
+schema_version: "1.0"
+devices:
+  - id: mock-nvr
+    name: Mock NVR (healthy baseline)
+    device_type: nvr
+    profile: mock-nvr
+    capabilities:
+      - shell.execute
+      - serial.read
+      - logs.collect
+      - metrics.collect
+    tags: [mock, nvr]
+    metadata:
+      scenario: normal
+      synthetic: true
+    resources:
+      - id: ssh-main
+        type: ssh
+        config: {host: 127.0.0.1, port: 2222}
+      - id: serial-main
+        type: serial
+        config: {port: MOCK-SERIAL-0, baudrate: 115200}
+      - id: metrics-main
+        type: metrics
+        config: {interval_seconds: 1}
+
+  - id: mock-nvr-crash
+    name: Mock NVR (kernel panic scenario)
+    device_type: nvr
+    profile: mock-nvr
+    capabilities:
+      - shell.execute
+      - serial.read
+      - logs.collect
+      - metrics.collect
+    tags: [mock, nvr, scenario]
+    metadata:
+      scenario: kernel-panic
+      synthetic: true
+    resources:
+      - id: ssh-main
+        type: ssh
+        config: {host: 127.0.0.1, port: 2223}
+      - id: serial-main
+        type: serial
+        config: {port: MOCK-SERIAL-1, baudrate: 115200}
+      - id: metrics-main
+        type: metrics
+        config: {interval_seconds: 1}
+
+  - id: mock-ipc-crash
+    name: Mock IPC (process crash scenario)
+    device_type: ipc
+    profile: mock-ipc
+    capabilities:
+      - shell.execute
+      - serial.read
+      - logs.collect
+      - metrics.collect
+    tags: [mock, ipc, scenario]
+    metadata:
+      scenario: process-crash
+      synthetic: true
+    resources:
+      - id: ssh-main
+        type: ssh
+        config: {host: 127.0.0.1, port: 2224}
+      - id: serial-main
+        type: serial
+        config: {port: MOCK-SERIAL-2, baudrate: 115200}
+      - id: metrics-main
+        type: metrics
+        config: {interval_seconds: 1}

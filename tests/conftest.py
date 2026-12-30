@@ -1,0 +1,77 @@
+"""Shared test fixtures: synthetic configs and managers, never real devices."""
+
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from device_studio.core.registry import DeviceRegistry
+from device_studio.observation.manager import ObservationManager
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+
+def write_config(path: Path, devices: list[dict[str, object]]) -> Path:
+    path.write_text(
+        yaml.safe_dump({"schema_version": "1.0", "devices": devices}, sort_keys=False),
+        encoding="utf-8",
+    )
+    return path
+
+
+@pytest.fixture
+def config_file(tmp_path: Path) -> Path:
+    devices = [
+        {
+            "id": "mock-nvr",
+            "name": "Mock NVR",
+            "device_type": "nvr",
+            "profile": "mock-nvr",
+            "capabilities": ["shell.execute", "logs.collect", "serial.read", "metrics.collect"],
+            "metadata": {"scenario": "normal"},
+            "resources": [
+                {"id": "ssh", "type": "ssh", "config": {"host": "127.0.0.1", "port": 2222}},
+                {
+                    "id": "serial",
+                    "type": "serial",
+                    "config": {"port": "MOCK-0", "baudrate": 115200},
+                },
+                {"id": "metrics", "type": "metrics", "config": {}},
+            ],
+        },
+        {
+            "id": "mock-nvr-crash",
+            "name": "Mock NVR crash",
+            "device_type": "nvr",
+            "profile": "mock-nvr",
+            "metadata": {"scenario": "kernel-panic"},
+            "resources": [
+                {"id": "ssh", "type": "ssh", "config": {"host": "127.0.0.1", "port": 2223}},
+                {
+                    "id": "serial",
+                    "type": "serial",
+                    "config": {"port": "MOCK-1", "baudrate": 115200},
+                },
+                {"id": "metrics", "type": "metrics", "config": {}},
+            ],
+        },
+    ]
+    return write_config(tmp_path / "devices.yaml", devices)
+
+
+@pytest.fixture
+def registry(config_file: Path) -> DeviceRegistry:
+    return DeviceRegistry.from_file(config_file)
+
+
+@pytest.fixture
+def artifacts(tmp_path: Path) -> Path:
+    return tmp_path / "artifacts"
+
+
+@pytest.fixture
+def manager(registry: DeviceRegistry, artifacts: Path) -> ObservationManager:
+    return ObservationManager(registry, artifacts)

@@ -1,0 +1,164 @@
+"""End-to-end observation tests against the mock device (no hardware)."""
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from device_studio.core.models import SourceStatus
+from device_studio.observation import manager as manager_module
+from device_studio.observation.collectors import COLLECTORS, CollectionContext, Collector
+from device_studio.observation.evidence import list_reports, load_events, load_report
+from device_studio.observation.manager import ObservationManager
+
+
+@pytest.mark.asyncio
+async def test_kernel_panic_end_to_end_creates_traceable_evidence(
+    manager: ObservationManager, artifacts: Path
+) -> None:
+    report = await manager.observe("mock-nvr-crash", 0.5, ["ssh", "serial", "metrics"])
+
+    assert report.status == "completed"
+    assert report.sources == {
+        "ssh": SourceStatus.AVAILABLE,
+        "serial": SourceStatus.AVAILABLE,
+        "metrics": SourceStatus.AVAILABLE,
+    }
+    assert len(report.findings) == 1
+    finding = report.findings[0]
+    assert finding.event_type == "kernel_panic"
+    assert finding.evidence_refs == ["serial/serial.log", "serial/raw.bin"]
+
+    run_dir = artifacts / report.observation_id
+    events = load_events(artifacts, report.observation_id)
+    assert events, "expected collected events"
+    assert [event.sequence for event in events] == list(range(len(events)))
+    assert all(event.run_id == report.observation_id for event in events)
+    assert finding.event_ids[0] in {event.event_id for event in events}
+    assert {event.source for event in events} == {"ssh", "serial", "metrics"}
+
+    serial_events = [event for event in events if event.source == "serial"]
+    assert any("Kernel panic" in event.payload.get("text", "") for event in serial_events)
+    assert (run_dir / "serial" / "raw.bin").read_bytes().startswith(b"Starting kernel")
+
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_paths = {entry["path"] for entry in manifest["files"]}
+    assert {"events.jsonl", "report.json", "report.md", "ssh/system.log"} <= manifest_paths
+    assert manifest["errors"] == []
+
+    saved = load_report(artifacts, report.observation_id)
+    assert saved.observation_id == report.observation_id
+    assert saved.findings[0].event_type == "kernel_panic"
+    assert (run_dir / "report.md").read_text(encoding="utf-8").startswith("# Observation Report")
+
+
+@pytest.mark.asyncio
+async def test_healthy_baseline_reports_no_findings(
+    manager: ObservationManager, artifacts: Path
+) -> None:
+    report = await manager.observe("mock-nvr", 0.3, ["ssh", "serial"])
+    assert report.status == "completed"
+    assert report.findings == []
+    assert "No candidate anomaly" in report.summary
+    assert all(item.events > 0 for item in report.coverage)
+    assert (artifacts / report.observation_id / "report.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_unknown_source_is_explicitly_unavailable(manager: ObservationManager) -> None:
+    report = await manager.observe("mock-nvr", 0.3, ["ssh", "web"])
+    assert report.status == "partial"
+    coverage = {item.source: item for item in report.coverage}
+    assert coverage["ssh"].status is SourceStatus.AVAILABLE
+    assert coverage["web"].status is SourceStatus.UNAVAILABLE
+    assert "unknown source" in (coverage["web"].detail or "")
+    assert "must not be treated as a pass" in report.summary
+
+
+@pytest.mark.asyncio
+async def test_all_sources_unavailable_marks_run_failed(
+    manager: ObservationManager,
+) -> None:
+    report = await manager.observe("mock-nvr", 0.2, ["web"])
+    assert report.status == "failed"
+    assert report.findings == []
+    assert "Data is insufficient" in report.summary
+
+
+@pytest.mark.asyncio
+async def test_single_collector_failure_is_isolated(
+    manager: ObservationManager, artifacts: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FailingCollector(Collector):
+        source = "metrics"
+        collector_name = "failing-test-collector"
+
+        async def _run(self, ctx: CollectionContext, deadline: float) -> str | None:
+            raise RuntimeError("simulated collector failure")
+
+    monkeypatch.setitem(COLLECTORS, "metrics", FailingCollector)
+    assert manager_module.COLLECTORS is COLLECTORS
+
+    report = await manager.observe("mock-nvr", 0.4, ["ssh", "serial", "metrics"])
+    assert report.status == "partial"
+    coverage = {item.source: item for item in report.coverage}
+    assert coverage["ssh"].status is SourceStatus.AVAILABLE
+    assert coverage["metrics"].status is SourceStatus.UNAVAILABLE
+    assert "simulated collector failure" in (coverage["metrics"].detail or "")
+    assert coverage["ssh"].events > 0
+
+    manifest = json.loads(
+        (artifacts / report.observation_id / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert any("simulated collector failure" in error for error in manifest["errors"])
+
+
+@pytest.mark.asyncio
+async def test_cancellation_stops_collectors_and_still_writes_report(
+    manager: ObservationManager, artifacts: Path
+) -> None:
+    task = asyncio.create_task(manager.observe("mock-nvr", 5.0, ["ssh", "serial"]))
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    reports = list_reports(artifacts)
+    assert reports and reports[0].status == "cancelled"
+    assert (artifacts / reports[0].observation_id / "report.json").exists()
+
+    # The device lock must have been released and the driver reusable.
+    follow_up = await asyncio.wait_for(manager.observe("mock-nvr", 0.2, ["ssh"]), timeout=2)
+    assert follow_up.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_observations_are_serialized_per_device(
+    manager: ObservationManager,
+) -> None:
+    async def run(duration: float) -> float:
+        report = await manager.observe("mock-nvr", duration, ["ssh"])
+        return report.started_at.timestamp()
+
+    first, second = await asyncio.gather(run(0.3), run(0.3))
+    # The second observation started only after the first finished, so the
+    # run directories and device state never overlap.
+    assert abs(first - second) >= 0.25
+    reports = list_reports(manager.artifacts_root)
+    assert len(reports) == 2
+    assert len({item.observation_id for item in reports}) == 2
+
+
+@pytest.mark.asyncio
+async def test_invalid_duration_and_empty_sources_rejected(
+    manager: ObservationManager,
+) -> None:
+    from device_studio.observation.manager import ObservationError
+
+    with pytest.raises(ObservationError, match="duration_seconds"):
+        await manager.observe("mock-nvr", 0, ["ssh"])
+    with pytest.raises(ObservationError, match="at least one source"):
+        await manager.observe("mock-nvr", 0.1, ["  "])
+    with pytest.raises(Exception, match="unknown device"):
+        await manager.observe("does-not-exist", 0.1, ["ssh"])
