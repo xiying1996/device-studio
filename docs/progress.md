@@ -2,6 +2,44 @@
 
 每次更新记录：日期、阶段、完成项、测试命令和结果、未完成项、阻塞、下一步。
 
+## 2026-12-30 — 跨进程设备独占、Coverage 语义与真实设备测试开关
+
+### 完成项
+
+- 跨进程设备独占：新增 `core/locks.py`，使用 `filelock`（4.7.0，MIT）在每个设备上持有
+  `artifacts/.locks/<device>.lock`。`ObservationManager` 在获得进程内 `asyncio.Lock` 后
+  再获取文件锁；CLI `observe` 新增 `--lock-timeout`（默认 30 秒），超时返回退出码 1，
+  且不会留下半成品 run 目录。锁文件路径做字符清洗，避免路径穿越。
+- Coverage 语义：Collector 流在观察截止时间之前结束时，有事件则标记 `PARTIAL`，
+  无事件则 `UNAVAILABLE`，不再标为 `AVAILABLE`。mock 内核 panic 场景现在报告为 `partial`
+  （ssh/serial 流在 panic 后提前结束），并给出“不得视为通过”的 summary。
+- 真实设备测试开关：新增 `tests/hardware/test_real_consoles.py`，标记 `hardware`，默认跳过；
+  设置 `DEVICE_STUDIO_HARDWARE_TESTS=1` 且 `configs/devices.local.yaml` 存在时，对其中每台
+  设备做 2 秒只读串口观察。已实际运行并通过。
+- 子节点控制台现已处于 `#` 提示符，可登录；三台控制台均已成功只读采集。
+
+### 测试与质量门禁（实际执行）
+
+```text
+ruff check src tests              -> All checks passed!
+ruff format --check src tests     -> 通过
+mypy                              -> Success: no issues found in 18 source files
+pytest -q                         -> 48 passed, 1 skipped（hardware 默认跳过）
+DEVICE_STUDIO_HARDWARE_TESTS=1 pytest -q -m hardware -> 1 passed
+```
+
+### 未完成 / 阻塞
+
+- 真实 SSH 与 pySerial 驱动仍未实现（当前真实设备只有 telnet 串口控制台）。
+- 未在真实设备执行任何写入类命令。
+- 硬件测试依赖本地 gitignored 配置，CI 环境默认跳过。
+
+### 下一步
+
+1. Phase 1：实现 SSH 驱动（AsyncSSH）或在有 SSH 能力设备上接入；串口独占已由跨进程锁覆盖。
+2. Phase 2：检测器阈值用真实场景校准；评估 SQLite 运行索引。
+3. 原生 Windows 与 Python 3.11/3.12 复现验证。
+
 ## 2026-12-30 — 真实 Telnet 串口控制台驱动（Phase 1 起步）
 
 ### 环境

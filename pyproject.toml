@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Proprietary" }
 dependencies = [
+    "filelock>=3.13",
     "pydantic>=2.6",
     "PyYAML>=6.0",
     "typer>=0.12",
@@ -34,6 +35,9 @@ packages = ["src/device_studio"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "hardware: opt-in tests against real lab devices (set DEVICE_STUDIO_HARDWARE_TESTS=1)",
+]
 
 [tool.ruff]
 line-length = 100

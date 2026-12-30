@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from device_studio import __version__
 from device_studio.core.driver import DriverError
+from device_studio.core.locks import DeviceBusyError
 from device_studio.core.models import DeviceEvent, ObservationReport
 from device_studio.core.registry import ConfigError, DeviceRegistry, DriverRegistry
 from device_studio.observation.evidence import (
@@ -290,13 +291,26 @@ def observe(
     device_id: str,
     duration: float = typer.Option(10.0, "--duration", help="Observation duration in seconds."),
     sources: str = typer.Option("ssh,serial,metrics", "--sources", help="Comma separated sources."),
+    lock_timeout: float = typer.Option(
+        30.0, "--lock-timeout", help="Seconds to wait for exclusive device access."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Print the report as JSON."),
 ) -> None:
     """Collect multiple event sources for a duration and generate evidence."""
     state = _state(ctx)
     try:
-        report = asyncio.run(_manager(state).observe(device_id, duration, _parse_sources(sources)))
-    except (ConfigError, ObservationError, EvidenceError, DriverError) as exc:
+        report = asyncio.run(
+            _manager(state).observe(
+                device_id, duration, _parse_sources(sources), lock_timeout=lock_timeout
+            )
+        )
+    except (
+        ConfigError,
+        ObservationError,
+        EvidenceError,
+        DriverError,
+        DeviceBusyError,
+    ) as exc:
         _fail(str(exc))
     if as_json:
         typer.echo(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))

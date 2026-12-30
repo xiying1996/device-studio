@@ -6,11 +6,13 @@
 - [ ] Phase 1：Device Core、SSH、Serial、资源锁。
   - [x] Mock SSH/Serial 路径、进程内设备独占锁
   - [x] 真实 telnet 串口控制台驱动与只读观察（实验室设备验证）
+  - [x] 跨进程文件锁设备独占、`--lock-timeout`、真实设备只读集成测试开关
   - [ ] 真实 AsyncSSH / pySerial 驱动、SSH 主机身份校验、串口独占与断线检测
 - [ ] Phase 2：Observation Engine、事件、检测器、时间线、证据与报告。
   - [x] 多源并行 Collector、EventBus、Detector、Timeline、Evidence Store、JSON/Markdown 报告
   - [x] 部分失败隔离、取消、资源释放、manifest SHA256
-  - [ ] 更完整的 Coverage 语义与检测器校准、SQLite 运行索引（按需）
+  - [x] Coverage 语义：流提前结束 → PARTIAL / UNAVAILABLE
+  - [ ] 检测器阈值真实场景校准、SQLite 运行索引（按需）
 - [ ] Phase 3：Browser Observation 与本地测试页面。
 - [ ] Phase 4：Video Observation。
 - [ ] Phase 5：Firmware 与 Test Engine。

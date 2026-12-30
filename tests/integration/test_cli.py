@@ -59,7 +59,7 @@ def test_observe_then_inspect_outputs(config_file: Path, artifacts: Path) -> Non
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
     observation_id = report["observation_id"]
-    assert report["status"] == "completed"
+    assert report["status"] == "partial"
     assert report["findings"][0]["event_type"] == "kernel_panic"
 
     result = runner.invoke(app, [*_base(config_file, artifacts), "observation", "list", "--json"])
@@ -129,3 +129,31 @@ def test_serial_list(config_file: Path, artifacts: Path) -> None:
     assert result.exit_code == 0
     entries = json.loads(result.stdout)
     assert {entry["device_id"] for entry in entries} == {"mock-nvr", "mock-nvr-crash"}
+
+
+def test_observe_reports_busy_device(config_file: Path, artifacts: Path) -> None:
+    from device_studio.core.locks import DeviceLocks
+    from tests.conftest import hold_lock_in_other_process
+
+    lock_path = DeviceLocks(artifacts / ".locks").path_for("mock-nvr")
+    process = hold_lock_in_other_process(lock_path, 5.0)
+    try:
+        result = runner.invoke(
+            app,
+            [
+                *_base(config_file, artifacts),
+                "observe",
+                "mock-nvr",
+                "--duration",
+                "0.2",
+                "--sources",
+                "ssh",
+                "--lock-timeout",
+                "0.2",
+            ],
+        )
+    finally:
+        process.kill()
+        process.wait()
+    assert result.exit_code == 1
+    assert "locked by another process or observation" in result.output

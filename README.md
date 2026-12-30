@@ -14,7 +14,7 @@ python3 -m venv .venv
 pip install -e ".[dev]"
 
 devicectl --config configs/devices.yaml device list
-devicectl --config configs/devices.yaml observe mock-nvr-crash --duration 2 --sources ssh,serial,metrics
+devicectl --config configs/devices.yaml observe mock-nvr-crash --duration 2 --sources ssh,serial,metrics --lock-timeout 30
 devicectl --config configs/devices.yaml observation list
 devicectl --config configs/devices.yaml observation report <observation-id>
 devicectl --config configs/devices.yaml observation timeline <observation-id>
@@ -30,7 +30,14 @@ mypy
 ```
 
 `configs/devices.yaml` 仅包含虚构设备，全部由本地 Mock Driver 驱动；真实设备配置不要提交到
-Git（`.gitignore` 已忽略 `configs/devices.local.yaml`）。
+Git（`.gitignore` 已忽略 `configs/devices.local.yaml`）。同一设备的观察通过文件锁跨进程独占，
+`--lock-timeout` 控制等待时间。
+
+真实设备测试默认关闭，需显式启用：
+
+```bash
+DEVICE_STUDIO_HARDWARE_TESTS=1 pytest -q -m hardware
+```
 
 ## 目标平台与结构
 

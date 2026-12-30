@@ -1,5 +1,6 @@
 """Shared test fixtures: synthetic configs and managers, never real devices."""
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -75,3 +76,27 @@ def artifacts(tmp_path: Path) -> Path:
 @pytest.fixture
 def manager(registry: DeviceRegistry, artifacts: Path) -> ObservationManager:
     return ObservationManager(registry, artifacts)
+
+
+_HOLD_LOCK_SCRIPT = """
+import sys, time
+from filelock import FileLock
+
+lock = FileLock(sys.argv[1])
+lock.acquire()
+print("locked", flush=True)
+time.sleep(float(sys.argv[2]))
+lock.release()
+"""
+
+
+def hold_lock_in_other_process(lock_path: Path, seconds: float) -> "subprocess.Popen[str]":
+    """Start a separate Python process that holds ``lock_path`` for ``seconds``."""
+    process = subprocess.Popen(
+        [sys.executable, "-c", _HOLD_LOCK_SCRIPT, str(lock_path), str(seconds)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert process.stdout is not None
+    assert process.stdout.readline().strip() == "locked"
+    return process

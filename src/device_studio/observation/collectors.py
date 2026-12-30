@@ -89,6 +89,10 @@ class Collector(ABC):
         if error is not None:
             status = SourceStatus.PARTIAL if produced else SourceStatus.UNAVAILABLE
             detail = error
+        elif detail is not None:
+            # The stream ended before the observation deadline: whatever was
+            # captured is usable, but coverage is incomplete.
+            status = SourceStatus.PARTIAL if produced else SourceStatus.UNAVAILABLE
         else:
             status = SourceStatus.AVAILABLE
         return Coverage(

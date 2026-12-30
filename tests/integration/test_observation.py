@@ -19,12 +19,17 @@ async def test_kernel_panic_end_to_end_creates_traceable_evidence(
 ) -> None:
     report = await manager.observe("mock-nvr-crash", 0.5, ["ssh", "serial", "metrics"])
 
-    assert report.status == "completed"
+    # After the simulated panic the mock ssh/serial streams end early, so
+    # coverage is partial even though events and a finding were captured.
+    assert report.status == "partial"
     assert report.sources == {
-        "ssh": SourceStatus.AVAILABLE,
-        "serial": SourceStatus.AVAILABLE,
+        "ssh": SourceStatus.PARTIAL,
+        "serial": SourceStatus.PARTIAL,
         "metrics": SourceStatus.AVAILABLE,
     }
+    details = {item.source: item.detail for item in report.coverage}
+    assert "ended before deadline" in (details["ssh"] or "")
+    assert "ended before deadline" in (details["serial"] or "")
     assert len(report.findings) == 1
     finding = report.findings[0]
     assert finding.event_type == "kernel_panic"
@@ -162,3 +167,27 @@ async def test_invalid_duration_and_empty_sources_rejected(
         await manager.observe("mock-nvr", 0.1, ["  "])
     with pytest.raises(Exception, match="unknown device"):
         await manager.observe("does-not-exist", 0.1, ["ssh"])
+
+
+@pytest.mark.asyncio
+async def test_device_busy_when_lock_is_held_by_another_process(
+    manager: ObservationManager, artifacts: Path
+) -> None:
+    from device_studio.core.locks import DeviceBusyError, DeviceLocks
+    from tests.conftest import hold_lock_in_other_process
+
+    lock_path = DeviceLocks(artifacts / ".locks").path_for("mock-nvr")
+    before = {path.name for path in artifacts.iterdir() if path.is_dir()}
+    process = hold_lock_in_other_process(lock_path, 5.0)
+    try:
+        with pytest.raises(DeviceBusyError, match="mock-nvr"):
+            await manager.observe("mock-nvr", 0.2, ["ssh"], lock_timeout=0.2)
+    finally:
+        process.kill()
+        process.wait()
+    # A locked device must not leave a half-written run directory behind.
+    after = {path.name for path in artifacts.iterdir() if path.is_dir()}
+    assert after == before
+
+    report = await manager.observe("mock-nvr", 0.2, ["ssh"], lock_timeout=1.0)
+    assert report.status == "completed"
