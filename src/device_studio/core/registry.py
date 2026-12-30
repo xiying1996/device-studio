@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from .driver import Driver
 from .mock_driver import MockDriver
 from .models import Device, DeviceConfig
+from .telnet_driver import TelnetConsoleDriver
 
 SUPPORTED_RESOURCE_TYPES = {"ssh", "serial", "web", "http", "rtsp", "power", "video", "metrics"}
 SUPPORTED_CAPABILITIES = {
@@ -59,6 +60,7 @@ class DriverRegistry:
         registry.register("ipc", MockDriver)
         registry.register("dvr", MockDriver)
         registry.register("linux", MockDriver)
+        registry.register("telnet-console", TelnetConsoleDriver)
         return registry
 
 

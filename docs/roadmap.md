@@ -5,6 +5,7 @@
   - [ ] 原生 Windows 10/11 安装说明与实际验证（SPEC 目标平台）
 - [ ] Phase 1：Device Core、SSH、Serial、资源锁。
   - [x] Mock SSH/Serial 路径、进程内设备独占锁
+  - [x] 真实 telnet 串口控制台驱动与只读观察（实验室设备验证）
   - [ ] 真实 AsyncSSH / pySerial 驱动、SSH 主机身份校验、串口独占与断线检测
 - [ ] Phase 2：Observation Engine、事件、检测器、时间线、证据与报告。
   - [x] 多源并行 Collector、EventBus、Detector、Timeline、Evidence Store、JSON/Markdown 报告

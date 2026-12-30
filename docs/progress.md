@@ -2,6 +2,46 @@
 
 每次更新记录：日期、阶段、完成项、测试命令和结果、未完成项、阻塞、下一步。
 
+## 2026-12-30 — 真实 Telnet 串口控制台驱动（Phase 1 起步）
+
+### 环境
+
+- 实验室设备只开放串口服务器 telnet 控制台（SSH 22 不可达）；真实设备地址与配置仅写在
+  被 gitignore 的 `configs/devices.local.yaml`，未进入仓库。
+- 当前可访问的控制台：两台处于 root shell；另有一台停在密码提示，未继续连接，等待授权方处理。
+
+### 完成项
+
+- 新增真实驱动 `TelnetConsoleDriver`（`core/telnet_driver.py`）：TCP 连接串口服务器，
+  过滤 telnet IAC 协商字节（跨分片、转义、子协商），支持连接超时、断连检测与资源清理；
+  可选 `probe_newline` 仅发送回车以唤醒空闲 shell，不发送任何命令。
+- DriverRegistry 注册 `telnet-console` 设备类型；可复用现有 Collector / Evidence Store。
+- 真实只读观察：对两台可登录控制台执行 `observe --sources serial`，两次均
+  `completed`、`serial: AVAILABLE`，证据目录含原始字节、解码文本与 manifest。
+- 新增单元测试覆盖 IAC 过滤、分片、驱动流读取、probe 回车、异常与资源清理。
+
+### 测试与质量门禁（实际执行）
+
+```text
+ruff check src tests            -> All checks passed!
+ruff format --check src tests   -> 通过
+mypy                            -> Success: no issues found in 17 source files
+pytest -q                       -> 41 passed
+```
+
+### 未完成 / 阻塞
+
+- 未对真实设备执行写入类命令（重启/升级/配置修改），只做了只读控制台采集。
+- 一台设备控制台停在密码提示，未尝试登录。
+- 采集只覆盖串口控制台；真实 SSH、指标与 Web 来源仍为 Mock 或未实现。
+- telnet 服务器返回的 ANSI 颜色码在解码文本中保留，尚未做展示层清洗。
+
+### 下一步
+
+1. 在获得授权和凭据后接入其余控制台，并确认是否需要命令级探测。
+2. 增加真实串口/SSH 集成测试（显式开关，默认关闭）。
+3. 继续 Phase 1：资源独占改为跨进程；Phase 2：Coverage 语义与检测器校准。
+
 ## 2026-12-30 — Phase 0 + Mock Observation 最小纵向闭环
 
 ### 环境检查
