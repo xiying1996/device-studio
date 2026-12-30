@@ -59,7 +59,7 @@ def test_observe_then_inspect_outputs(config_file: Path, artifacts: Path) -> Non
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
     observation_id = report["observation_id"]
-    assert report["status"] == "completed"
+    assert report["status"] == "partial"
     assert report["findings"][0]["event_type"] == "kernel_panic"
 
     result = runner.invoke(app, [*_base(config_file, artifacts), "observation", "list", "--json"])

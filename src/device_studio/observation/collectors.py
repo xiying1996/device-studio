@@ -39,6 +39,7 @@ class CollectionContext:
     started_monotonic: float
     sequence: Iterator[int] = field(default_factory=lambda: itertools.count())
     events_emitted: int = 0
+    source_counts: dict[str, int] = field(default_factory=dict)
 
 
 async def emit(
@@ -64,6 +65,7 @@ async def emit(
         artifact_refs=artifact_refs,
     )
     ctx.events_emitted += 1
+    ctx.source_counts[source] = ctx.source_counts.get(source, 0) + 1
     await ctx.bus.publish(event)
     return event
 
@@ -75,7 +77,7 @@ class Collector(ABC):
     collector_name: str = ""
 
     async def collect(self, ctx: CollectionContext, deadline: float) -> Coverage:
-        before = ctx.events_emitted
+        before = ctx.source_counts.get(self.source, 0)
         detail: str | None = None
         error: str | None = None
         try:
@@ -85,10 +87,12 @@ class Collector(ABC):
         except Exception as exc:  # noqa: BLE001 - failures become coverage, not crashes
             error = f"{type(exc).__name__}: {exc}"
             ctx.store.record_error(f"collector {self.source}: {error}")
-        produced = ctx.events_emitted - before
+        produced = ctx.source_counts.get(self.source, 0) - before
         if error is not None:
             status = SourceStatus.PARTIAL if produced else SourceStatus.UNAVAILABLE
             detail = error
+        elif detail == "stream ended before deadline":
+            status = SourceStatus.PARTIAL if produced else SourceStatus.UNAVAILABLE
         else:
             status = SourceStatus.AVAILABLE
         return Coverage(

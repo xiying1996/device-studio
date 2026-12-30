@@ -19,10 +19,10 @@ async def test_kernel_panic_end_to_end_creates_traceable_evidence(
 ) -> None:
     report = await manager.observe("mock-nvr-crash", 0.5, ["ssh", "serial", "metrics"])
 
-    assert report.status == "completed"
+    assert report.status == "partial"
     assert report.sources == {
-        "ssh": SourceStatus.AVAILABLE,
-        "serial": SourceStatus.AVAILABLE,
+        "ssh": SourceStatus.PARTIAL,
+        "serial": SourceStatus.PARTIAL,
         "metrics": SourceStatus.AVAILABLE,
     }
     assert len(report.findings) == 1
@@ -37,6 +37,8 @@ async def test_kernel_panic_end_to_end_creates_traceable_evidence(
     assert all(event.run_id == report.observation_id for event in events)
     assert finding.event_ids[0] in {event.event_id for event in events}
     assert {event.source for event in events} == {"ssh", "serial", "metrics"}
+    for item in report.coverage:
+        assert item.events == sum(event.source == item.source for event in events)
 
     serial_events = [event for event in events if event.source == "serial"]
     assert any("Kernel panic" in event.payload.get("text", "") for event in serial_events)
@@ -95,6 +97,7 @@ async def test_single_collector_failure_is_isolated(
         collector_name = "failing-test-collector"
 
         async def _run(self, ctx: CollectionContext, deadline: float) -> str | None:
+            await asyncio.sleep(0.1)  # Other sources emit while this source is failing.
             raise RuntimeError("simulated collector failure")
 
     monkeypatch.setitem(COLLECTORS, "metrics", FailingCollector)
@@ -105,6 +108,7 @@ async def test_single_collector_failure_is_isolated(
     coverage = {item.source: item for item in report.coverage}
     assert coverage["ssh"].status is SourceStatus.AVAILABLE
     assert coverage["metrics"].status is SourceStatus.UNAVAILABLE
+    assert coverage["metrics"].events == 0
     assert "simulated collector failure" in (coverage["metrics"].detail or "")
     assert coverage["ssh"].events > 0
 
