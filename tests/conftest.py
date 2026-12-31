@@ -25,7 +25,7 @@ def write_config(path: Path, devices: list[dict[str, object]]) -> Path:
 
 @pytest.fixture
 def config_file(tmp_path: Path) -> Path:
-    devices = [
+    devices: list[dict[str, object]] = [
         {
             "id": "mock-nvr",
             "name": "Mock NVR",
@@ -98,5 +98,6 @@ def hold_lock_in_other_process(lock_path: Path, seconds: float) -> "subprocess.P
         text=True,
     )
     assert process.stdout is not None
-    assert process.stdout.readline().strip() == "locked"
+    with process.stdout:
+        assert process.stdout.readline().strip() == "locked"
     return process

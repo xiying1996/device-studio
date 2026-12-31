@@ -1,7 +1,7 @@
 """Driver abstraction and the local mock driver used for the Phase 0 slice."""
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any
 
 from pydantic import BaseModel
@@ -42,10 +42,15 @@ class Driver(ABC):
     @abstractmethod
     async def exec_command(self, command: str) -> ExecResult: ...
 
-    def stream_ssh(self) -> AsyncIterator[str]:
+    def check_command(self, command: str) -> None:
+        """Reject unsupported commands before opening a connection."""
+        if "shell.execute" not in self.device.capabilities:
+            raise CapabilityNotSupported("shell.execute is not enabled")
+
+    def stream_ssh(self) -> AsyncGenerator[bytes, None]:
         raise CapabilityNotSupported(f"{self.device.id} has no ssh log stream")
 
-    def stream_serial(self) -> AsyncIterator[bytes]:
+    def stream_serial(self) -> AsyncGenerator[bytes, None]:
         raise CapabilityNotSupported(f"{self.device.id} has no serial stream")
 
     def stream_metrics(self) -> AsyncIterator[dict[str, Any]]:

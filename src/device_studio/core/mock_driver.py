@@ -7,7 +7,7 @@ are configuration, never real device protocols.
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any
 
 from .driver import Driver, DriverError, ExecResult
@@ -51,7 +51,7 @@ class MockDriver(Driver):
         return ExecResult(command=command, stdout=f"mock: {command}\n", stderr="", exit_code=0)
 
     # -- ssh system log stream ------------------------------------------------
-    async def stream_ssh(self) -> AsyncIterator[str]:
+    async def stream_ssh(self) -> AsyncGenerator[bytes, None]:
         if not self.connected:
             raise DriverError("mock device is not connected")
         index = 0
@@ -60,7 +60,7 @@ class MockDriver(Driver):
             line = self._ssh_line(index)
             if line is None:
                 return
-            yield line
+            yield (line + "\n").encode("utf-8")
             await asyncio.sleep(TICK_SECONDS)
 
     def _ssh_line(self, index: int) -> str | None:
@@ -87,7 +87,7 @@ class MockDriver(Driver):
         return base
 
     # -- serial console stream ------------------------------------------------
-    async def stream_serial(self) -> AsyncIterator[bytes]:
+    async def stream_serial(self) -> AsyncGenerator[bytes, None]:
         if not self.connected:
             raise DriverError("mock device is not connected")
         index = 0

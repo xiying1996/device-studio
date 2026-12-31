@@ -8,7 +8,9 @@ from pydantic import ValidationError
 from .driver import Driver
 from .mock_driver import MockDriver
 from .models import Device, DeviceConfig
-from .telnet_driver import TelnetConsoleDriver
+from .serial_driver import SerialConfig, SerialDriver
+from .ssh_driver import SSHConfig, SSHDriver
+from .telnet_driver import TelnetConfig, TelnetConsoleDriver
 
 SUPPORTED_RESOURCE_TYPES = {"ssh", "serial", "web", "http", "rtsp", "power", "video", "metrics"}
 SUPPORTED_CAPABILITIES = {
@@ -32,6 +34,43 @@ class ConfigError(Exception):
     """Raised when the device configuration cannot be loaded."""
 
 
+def _channels(device: Device) -> list[Device]:
+    """Project a composite onto its drivers without sharing unrelated capabilities."""
+    if device.device_type != "composite":
+        return [device]
+    if device.resource_types() != {"ssh", "serial"} or len(device.resources) != 2:
+        raise ConfigError("composite requires exactly one SSH and one serial resource")
+    if len({r.id for r in device.resources}) != len(device.resources):
+        raise ConfigError("composite resource IDs must be unique")
+    channels = []
+    allowed = {"logs.collect", "shell.execute", "serial.read"}
+    if not {"logs.collect", "serial.read"} <= set(device.capabilities) <= allowed:
+        raise ConfigError(
+            "composite requires logs.collect and serial.read, optionally shell.execute"
+        )
+    for resource in device.resources:
+        if resource.type == "ssh":
+            if resource.driver != "ssh":
+                raise ConfigError("SSH resource requires driver ssh")
+            capabilities = [
+                c for c in device.capabilities if c in {"shell.execute", "logs.collect"}
+            ]
+        else:
+            if resource.driver not in {"serial-console", "telnet-console"}:
+                raise ConfigError("serial resource needs a serial-console or telnet-console driver")
+            capabilities = ["serial.read"]
+        channels.append(
+            device.model_copy(
+                update={
+                    "device_type": resource.driver,
+                    "resources": [resource],
+                    "capabilities": capabilities,
+                }
+            )
+        )
+    return channels
+
+
 class DriverRegistry:
     """Maps a device type/profile to a driver implementation."""
 
@@ -53,6 +92,14 @@ class DriverRegistry:
             )
         return driver_cls(device)
 
+    def for_resources(self, device: Device, types: set[str] | None = None) -> list[Driver]:
+        """Create one instance per selected transport, retaining shared Mock sessions."""
+        return [
+            self.create(channel)
+            for channel in _channels(device)
+            if types is None or channel.resource_types() & types
+        ]
+
     @classmethod
     def default(cls) -> "DriverRegistry":
         registry = cls()
@@ -61,6 +108,8 @@ class DriverRegistry:
         registry.register("dvr", MockDriver)
         registry.register("linux", MockDriver)
         registry.register("telnet-console", TelnetConsoleDriver)
+        registry.register("serial-console", SerialDriver)
+        registry.register("ssh", SSHDriver)
         return registry
 
 
@@ -112,8 +161,17 @@ class DeviceRegistry:
         problems: list[str] = []
         if not device.id:
             problems.append("id must not be empty")
+        if device.device_type == "composite":
+            try:
+                for channel in _channels(device):
+                    problems.extend(self.validate(channel))
+            except ConfigError as exc:
+                problems.append(str(exc))
+            return problems
         seen_types: set[str] = set()
         for resource in device.resources:
+            if resource.driver is not None and resource.driver != device.device_type:
+                problems.append(f"resource {resource.id!r} conflicts with device driver")
             if resource.type not in SUPPORTED_RESOURCE_TYPES:
                 problems.append(f"unsupported resource type {resource.type!r}")
             if resource.type in seen_types:
@@ -127,6 +185,34 @@ class DeviceRegistry:
                 problems.append("web resource requires 'url'")
             if resource.type == "rtsp" and not {"url"} <= resource.config.keys():
                 problems.append("rtsp resource requires 'url'")
+        if device.device_type == "ssh":
+            try:
+                SSHConfig.for_device(device)
+            except ValueError as exc:
+                problems.append(f"invalid SSH configuration: {exc}")
+        if device.device_type == "telnet-console":
+            serial = device.resource("serial")
+            if serial is None or seen_types != {"serial"}:
+                problems.append("telnet-console requires exactly one serial resource")
+            else:
+                try:
+                    TelnetConfig.model_validate(serial.config)
+                except ValidationError as exc:
+                    problems.append(f"invalid telnet config: {exc}")
+        if device.device_type == "serial-console":
+            serial = device.resource("serial")
+            if serial is None or seen_types != {"serial"}:
+                problems.append("serial-console requires exactly one serial resource")
+            else:
+                try:
+                    SerialConfig.model_validate(serial.config)
+                except ValidationError as exc:
+                    problems.append(f"invalid serial config: {exc}")
+            if "serial.read" not in device.capabilities or set(device.capabilities) - {
+                "serial.read",
+                "serial.write",
+            }:
+                problems.append("serial-console requires serial.read and optionally serial.write")
         for capability in device.capabilities:
             if capability not in SUPPORTED_CAPABILITIES:
                 problems.append(f"unsupported capability {capability!r}")

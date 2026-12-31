@@ -1,15 +1,16 @@
 """Collectors: raw evidence capture plus normalized event publication."""
 
 import asyncio
-import itertools
 import json
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from device_studio.core.driver import Driver
+from device_studio.core.driver import Driver, DriverError
 from device_studio.core.models import (
     Coverage,
     Device,
@@ -37,8 +38,7 @@ class CollectionContext:
     store: EvidenceStore
     started_at: datetime
     started_monotonic: float
-    sequence: Iterator[int] = field(default_factory=lambda: itertools.count())
-    events_emitted: int = 0
+    counts: Counter[str] = field(default_factory=Counter)
 
 
 async def emit(
@@ -58,12 +58,14 @@ async def emit(
         event_type=event_type,
         timestamp=utcnow(),
         monotonic_seconds=asyncio.get_running_loop().time() - ctx.started_monotonic,
-        sequence=next(ctx.sequence),
+        sequence=ctx.counts.total(),
         severity=severity,
         payload=payload,
         artifact_refs=artifact_refs,
     )
-    ctx.events_emitted += 1
+    # Only persisted events may contribute to coverage and findings.
+    ctx.store.append_event(event)
+    ctx.counts[source] += 1
     await ctx.bus.publish(event)
     return event
 
@@ -75,24 +77,22 @@ class Collector(ABC):
     collector_name: str = ""
 
     async def collect(self, ctx: CollectionContext, deadline: float) -> Coverage:
-        before = ctx.events_emitted
         detail: str | None = None
-        error: str | None = None
+        timer = asyncio.timeout_at(deadline)
         try:
-            detail = await self._run(ctx, deadline)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - failures become coverage, not crashes
-            error = f"{type(exc).__name__}: {exc}"
-            ctx.store.record_error(f"collector {self.source}: {error}")
-        produced = ctx.events_emitted - before
-        if error is not None:
+            async with timer:
+                detail = await self._run(ctx, deadline)
+        except Exception as exc:
+            # Only the requested observation deadline is a normal timeout.
+            if not (isinstance(exc, TimeoutError) and timer.expired()):
+                detail = f"{type(exc).__name__}: {exc}"
+                ctx.store.record_error(f"collector {self.source}: {detail}")
+        produced = ctx.counts[self.source]
+        if detail is not None:
             status = SourceStatus.PARTIAL if produced else SourceStatus.UNAVAILABLE
-            detail = error
-        elif detail is not None:
-            # The stream ended before the observation deadline: whatever was
-            # captured is usable, but coverage is incomplete.
-            status = SourceStatus.PARTIAL if produced else SourceStatus.UNAVAILABLE
+        elif not produced:
+            status = SourceStatus.UNAVAILABLE
+            detail = "no events received before deadline"
         else:
             status = SourceStatus.AVAILABLE
         return Coverage(
@@ -108,60 +108,92 @@ class Collector(ABC):
         """Consume the source until the deadline; return an optional detail note."""
 
 
-class SshLogCollector(Collector):
+class LineCollector(Collector):
+    """Preserve the input stream and frame lines independently of transport reads."""
+
+    raw_path: str
+    max_line_bytes = 64 * 1024
+
+    @abstractmethod
+    def stream(self, driver: Driver) -> AsyncGenerator[bytes, None]: ...
+
+    async def _run(self, ctx: CollectionContext, deadline: float) -> str | None:
+        pending = bytearray()
+        offset = 0
+        try:
+            async with aclosing(self.stream(ctx.driver)) as stream:
+                async for chunk in stream:
+                    ctx.store.write_raw(self.raw_path, chunk)
+                    pending.extend(chunk)
+                    # Bound memory even when a device sends no line terminators.
+                    while pending:
+                        end = pending.find(b"\n", 0, self.max_line_bytes) + 1
+                        if not end and len(pending) < self.max_line_bytes:
+                            break
+                        length = end or self.max_line_bytes
+                        raw = bytes(pending[:length])
+                        del pending[:length]
+                        await self._record(ctx, raw, offset)
+                        offset += length
+                    await asyncio.sleep(0)
+        except (asyncio.CancelledError, OSError, DriverError):
+            if pending:
+                await self._record(ctx, bytes(pending), offset)
+            raise
+        if pending:
+            await self._record(ctx, bytes(pending), offset)
+        return "stream ended before deadline"
+
+    async def _record(self, ctx: CollectionContext, raw: bytes, offset: int) -> None:
+        replaced = False
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", errors="replace")
+            replaced = True
+        text = text.rstrip("\r\n")
+        event_type, severity = classify_ssh_line(text)
+        payload: dict[str, object] = {
+            "byte_offset": offset,
+            "byte_length": len(raw),
+            "raw_path": self.raw_path,
+            "encoding": "utf-8",
+            "decoded_with_replacement": replaced,
+        }
+        refs = [self.raw_path]
+        if self.source == "serial":
+            ctx.store.write_raw(SERIAL_LOG, (text + "\n").encode("utf-8"))
+            refs.insert(0, SERIAL_LOG)
+            event_type = "serial"
+            payload["text"] = text
+        else:
+            payload["line"] = text
+        await emit(
+            ctx,
+            source=self.source,
+            event_type=event_type,
+            severity=severity,
+            payload=payload,
+            artifact_refs=refs,
+        )
+
+
+class SshLogCollector(LineCollector):
     source = "ssh"
     collector_name = "ssh-log"
+    raw_path = SSH_LOG
 
-    async def _run(self, ctx: CollectionContext, deadline: float) -> str | None:
-        ended_early = False
-        try:
-            async with asyncio.timeout_at(deadline):
-                async for line in ctx.driver.stream_ssh():
-                    ctx.store.write_raw(SSH_LOG, (line + "\n").encode("utf-8"))
-                    event_type, severity = classify_ssh_line(line)
-                    await emit(
-                        ctx,
-                        source=self.source,
-                        event_type=event_type,
-                        severity=severity,
-                        payload={"line": line},
-                        artifact_refs=[SSH_LOG],
-                    )
-                ended_early = True
-        except TimeoutError:
-            pass
-        return "stream ended before deadline" if ended_early else None
+    def stream(self, driver: Driver) -> AsyncGenerator[bytes, None]:
+        return driver.stream_ssh()
 
 
-class SerialCollector(Collector):
+class SerialCollector(LineCollector):
     source = "serial"
     collector_name = "serial-console"
+    raw_path = SERIAL_RAW
 
-    async def _run(self, ctx: CollectionContext, deadline: float) -> str | None:
-        ended_early = False
-        try:
-            async with asyncio.timeout_at(deadline):
-                async for raw in ctx.driver.stream_serial():
-                    ctx.store.write_raw(SERIAL_RAW, raw)
-                    text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                    ctx.store.write_raw(SERIAL_LOG, (text + "\n").encode("utf-8"))
-                    _, severity = classify_ssh_line(text)
-                    await emit(
-                        ctx,
-                        source=self.source,
-                        event_type="serial",
-                        severity=severity,
-                        payload={
-                            "text": text,
-                            "encoding": "utf-8",
-                            "decoded_with_replacement": True,
-                        },
-                        artifact_refs=[SERIAL_LOG, SERIAL_RAW],
-                    )
-                ended_early = True
-        except TimeoutError:
-            pass
-        return "stream ended before deadline" if ended_early else None
+    def stream(self, driver: Driver) -> AsyncGenerator[bytes, None]:
+        return driver.stream_serial()
 
 
 class MetricsCollector(Collector):
@@ -169,31 +201,21 @@ class MetricsCollector(Collector):
     collector_name = "mock-metrics"
 
     async def _run(self, ctx: CollectionContext, deadline: float) -> str | None:
-        ended_early = False
-        try:
-            async with asyncio.timeout_at(deadline):
-                async for payload in ctx.driver.stream_metrics():
-                    ctx.store.write_raw(
-                        METRICS_LOG,
-                        (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode(
-                            "utf-8"
-                        ),
-                    )
-                    typed_payload: dict[str, object] = {
-                        str(key): value for key, value in payload.items()
-                    }
-                    await emit(
-                        ctx,
-                        source=self.source,
-                        event_type="metric",
-                        severity=Severity.INFO,
-                        payload=typed_payload,
-                        artifact_refs=[METRICS_LOG],
-                    )
-                ended_early = True
-        except TimeoutError:
-            pass
-        return "stream ended before deadline" if ended_early else None
+        async for payload in ctx.driver.stream_metrics():
+            ctx.store.write_raw(
+                METRICS_LOG,
+                (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"),
+            )
+            typed_payload: dict[str, object] = {str(key): value for key, value in payload.items()}
+            await emit(
+                ctx,
+                source=self.source,
+                event_type="metric",
+                severity=Severity.INFO,
+                payload=typed_payload,
+                artifact_refs=[METRICS_LOG],
+            )
+        return "stream ended before deadline"
 
 
 COLLECTORS: dict[str, type[Collector]] = {

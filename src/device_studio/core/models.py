@@ -39,6 +39,7 @@ class Resource(BaseModel):
 
     id: str
     type: Literal["ssh", "serial", "web", "http", "rtsp", "power", "video", "metrics"]
+    driver: Literal["ssh", "serial-console", "telnet-console"] | None = None
     config: dict[str, Any] = Field(default_factory=dict)
     status: DeviceStatus = DeviceStatus.UNKNOWN
 
@@ -109,6 +110,10 @@ class Coverage(BaseModel):
     source: str
     status: SourceStatus
     collector: str | None = None
+    resource_id: str | None = None
+    driver: str | None = None
+    start_offset_seconds: float | None = Field(default=None, ge=0)
+    duration_seconds: float | None = Field(default=None, ge=0)
     detail: str | None = None
     events: int = 0
 
@@ -117,8 +122,19 @@ class ArtifactRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     path: str
-    sha256: str
-    size_bytes: int
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    size_bytes: int = Field(ge=0, strict=True)
+
+
+class EvidenceManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["1.0"]
+    observation_id: str
+    device_id: str
+    created_at: datetime
+    files: list[ArtifactRef]
+    errors: list[str]
 
 
 class ObservationReport(BaseModel):
@@ -131,6 +147,7 @@ class ObservationReport(BaseModel):
     device_id: str
     status: Literal["completed", "partial", "failed", "cancelled"]
     duration_seconds: float
+    overlap_seconds: float | None = Field(default=None, ge=0)
     started_at: datetime
     finished_at: datetime
     coverage: list[Coverage]

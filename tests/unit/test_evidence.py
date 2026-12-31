@@ -79,3 +79,77 @@ def test_write_raw_appends_bytes(tmp_path: Path) -> None:
     store.write_raw("serial/raw.bin", b"\x00\xff")
     store.write_raw("serial/raw.bin", b"xy")
     assert (store.run_dir / "serial/raw.bin").read_bytes() == b"\x00\xffxy"
+
+
+def test_incomplete_manifest_never_publishes_completed_report(tmp_path: Path) -> None:
+    store = EvidenceStore(tmp_path, "run-5", "mock-nvr")
+    store.write_report(_report("run-5"))
+    (store.run_dir / "manifest.json.tmp").mkdir()
+    with pytest.raises(EvidenceError, match="failed to write manifest"):
+        store.finalize()
+    assert not list_reports(tmp_path)
+    with pytest.raises(EvidenceError, match="incomplete"):
+        load_report(tmp_path, "run-5")
+    with pytest.raises(EvidenceError, match="invalid observation ID"):
+        load_report(tmp_path, "..")
+
+
+@pytest.mark.parametrize(
+    "defect",
+    ["missing", "changed", "extra", "symlink", "bad-path", "duplicate", "wrong-id", "invalid"],
+)
+def test_verification_refuses_invalid_evidence_and_preserves_zip(
+    tmp_path: Path, defect: str
+) -> None:
+    import json
+
+    from device_studio.observation.evidence import export_evidence, verify_evidence
+
+    store = EvidenceStore(tmp_path, "run-verify", "mock-nvr")
+    store.write_raw("ssh/system.log", b"initial")
+    store.write_report(_report(store.observation_id))
+    manifest = store.finalize()
+    archive = export_evidence(tmp_path, store.observation_id)
+    previous = archive.read_bytes()
+    data = store.run_dir / "ssh/system.log"
+    if defect == "missing":
+        data.unlink()
+    elif defect == "changed":
+        data.write_bytes(b"changed")
+    elif defect == "extra":
+        (store.run_dir / "unlisted.txt").write_text("unexpected")
+    elif defect == "symlink":
+        data.unlink()
+        target = tmp_path / "external"
+        target.write_bytes(b"initial")
+        try:
+            data.symlink_to(target)
+        except OSError:
+            pytest.skip("symlinks unavailable on this host")
+    else:
+        if defect == "bad-path":
+            manifest["files"][0]["path"] = "../file"
+        elif defect == "duplicate":
+            manifest["files"].append(manifest["files"][0])
+        elif defect == "wrong-id":
+            manifest["observation_id"] = "another-id"
+        else:
+            manifest["files"][0]["sha256"] = "invalid"
+        (store.run_dir / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(EvidenceError):
+        verify_evidence(tmp_path, store.observation_id)
+    with pytest.raises(EvidenceError):
+        export_evidence(tmp_path, store.observation_id)
+    assert archive.read_bytes() == previous
+    assert not list(tmp_path.glob("*.zip.tmp"))
+
+
+def test_verify_large_file_by_chunks(tmp_path: Path) -> None:
+    from device_studio.observation.evidence import verify_evidence
+
+    store = EvidenceStore(tmp_path, "run-large", "mock-nvr")
+    store.write_raw("ssh/system.log", b"line\n" * 500000)
+    store.write_report(_report(store.observation_id))
+    store.finalize()
+    result = verify_evidence(tmp_path, store.observation_id)
+    assert {item.path: item.size_bytes for item in result.files}["ssh/system.log"] == 2500000

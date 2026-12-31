@@ -6,7 +6,9 @@ Exit codes: 0 success, 1 operational/validation error, 2 invalid usage.
 import asyncio
 import json
 import os
-import zipfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -14,15 +16,19 @@ import typer
 from pydantic import BaseModel
 
 from device_studio import __version__
-from device_studio.core.driver import DriverError
-from device_studio.core.locks import DeviceBusyError
-from device_studio.core.models import DeviceEvent, ObservationReport
+from device_studio.core.driver import Driver, DriverError
+from device_studio.core.locks import DeviceBusyError, DeviceLocks
+from device_studio.core.models import DeviceEvent, ObservationReport, Severity
 from device_studio.core.registry import ConfigError, DeviceRegistry, DriverRegistry
+from device_studio.core.serial_driver import local_ports
 from device_studio.observation.evidence import (
     EvidenceError,
+    export_evidence,
+    finalized_run,
     list_reports,
     load_events,
     load_report,
+    verify_evidence,
 )
 from device_studio.observation.manager import ObservationError, ObservationManager
 from device_studio.observation.timeline import Timeline
@@ -66,6 +72,16 @@ def _dump_model(model: BaseModel, as_json: bool) -> None:
 
 def _registry(state: CliState) -> DeviceRegistry:
     return DeviceRegistry.from_file(state.config)
+
+
+@asynccontextmanager
+async def _connected(locks: DeviceLocks, driver: Driver) -> AsyncIterator[None]:
+    async with locks.hold_channel(driver.device):
+        try:
+            await driver.connect()
+            yield
+        finally:
+            await driver.disconnect()
 
 
 def _manager(state: CliState) -> ObservationManager:
@@ -170,28 +186,52 @@ def device_health(
     state = _state(ctx)
     try:
         device = _registry(state).get(device_id)
-        driver = DriverRegistry.default().create(device)
+        drivers = DriverRegistry.default().for_resources(device)
     except (ConfigError, DriverError) as exc:
         _fail(str(exc))
 
     async def run() -> dict[str, Any]:
-        await driver.connect()
-        try:
-            healthy = await driver.health_check()
-        finally:
-            await driver.disconnect()
-        payload: dict[str, Any] = {"device_id": device_id, "healthy": healthy}
-        describe = getattr(driver, "describe", None)
-        if callable(describe):
-            payload["driver"] = describe()
+        locks = DeviceLocks(state.artifacts / ".locks")
+
+        async def probe(driver: Driver) -> dict[str, Any]:
+            item: dict[str, Any] = {
+                "driver": type(driver).__name__,
+                "resources": [r.id for r in driver.device.resources],
+            }
+            try:
+                async with _connected(locks, driver):
+                    item["healthy"] = await driver.health_check()
+            except (DeviceBusyError, DriverError, OSError) as exc:
+                item.update(healthy=False, error=str(exc))
+            return item
+
+        async with locks.hold(device_id):
+            channels = await asyncio.gather(*(probe(driver) for driver in drivers))
+        payload: dict[str, Any] = {
+            "device_id": device_id,
+            "healthy": all(item["healthy"] for item in channels),
+            "channels": channels,
+        }
+        if len(drivers) == 1:
+            describe = getattr(drivers[0], "describe", None)
+            if callable(describe):
+                payload["driver"] = describe()
         return payload
 
-    payload = asyncio.run(run())
+    try:
+        payload = asyncio.run(run())
+    except (DeviceBusyError, DriverError, OSError) as exc:
+        _fail(str(exc))
     if as_json:
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         result = "healthy" if payload["healthy"] else "unhealthy"
         typer.echo(f"device {device_id!r} is {result}")
+        for item in payload["channels"]:
+            if "error" in item:
+                typer.echo(f"{item['driver']}: {item['error']}", err=True)
+    if not payload["healthy"]:
+        raise typer.Exit(1)
 
 
 @app.command("exec")
@@ -205,20 +245,26 @@ def exec_command(
     state = _state(ctx)
     try:
         device = _registry(state).get(device_id)
-        driver = DriverRegistry.default().create(device)
+        registry = DriverRegistry.default()
+        if device.device_type == "composite":
+            (driver,) = registry.for_resources(device, {"ssh"})
+        else:
+            driver = registry.create(device)
     except ConfigError as exc:
         _fail(str(exc))
 
+    if device.device_type in {"serial-console", "telnet-console"}:
+        _fail("serial consoles do not support structured exec")
+
     async def run() -> Any:
-        await driver.connect()
-        try:
+        locks = DeviceLocks(state.artifacts / ".locks")
+        async with locks.hold(device.id), _connected(locks, driver):
             return await driver.exec_command(command)
-        finally:
-            await driver.disconnect()
 
     try:
+        driver.check_command(command)
         result = asyncio.run(run())
-    except DriverError as exc:
+    except (DeviceBusyError, DriverError, OSError) as exc:
         _fail(str(exc))
     if as_json:
         typer.echo(json.dumps(result.model_dump(), ensure_ascii=False, indent=2))
@@ -232,8 +278,22 @@ def exec_command(
 
 # -- serial --------------------------------------------------------------------
 @serial_app.command("list")
-def serial_list(ctx: typer.Context, as_json: bool = typer.Option(False, "--json")) -> None:
-    """List serial resources declared in the device configuration."""
+def serial_list(
+    ctx: typer.Context,
+    as_json: bool = typer.Option(False, "--json"),
+    local: bool = typer.Option(False, "--local", help="Enumerate OS ports without opening them."),
+) -> None:
+    """List configured resources, or enumerate local serial ports with --local."""
+    if local:
+        try:
+            ports = local_ports()
+        except OSError as exc:
+            _fail(str(exc))
+        if as_json:
+            typer.echo(json.dumps([{"port": port} for port in ports], ensure_ascii=False))
+        else:
+            typer.echo("\n".join(ports) or "no local serial ports found")
+        return
     try:
         devices = _registry(_state(ctx)).all()
     except ConfigError as exc:
@@ -267,10 +327,17 @@ def _parse_sources(sources: str) -> list[str]:
 def _print_report(report: ObservationReport, artifacts: Path) -> None:
     typer.echo(f"Observation {report.observation_id}: {report.status}")
     typer.echo(f"Device: {report.device_id}  Duration: {report.duration_seconds:.2f}s")
+    if report.overlap_seconds is not None:
+        typer.echo(f"Shared collection window: {report.overlap_seconds:.3f}s")
     typer.echo("Coverage:")
     for item in report.coverage:
         detail = f" ({item.detail})" if item.detail else ""
-        typer.echo(f"  {item.source}: {item.status} events={item.events}{detail}")
+        timing = ""
+        if item.start_offset_seconds is not None and item.duration_seconds is not None:
+            timing = (
+                f" start=+{item.start_offset_seconds:.3f}s duration={item.duration_seconds:.3f}s"
+            )
+        typer.echo(f"  {item.source}: {item.status} events={item.events}{timing}{detail}")
     if report.findings:
         typer.echo("Findings:")
         for finding in report.findings:
@@ -290,7 +357,9 @@ def observe(
     ctx: typer.Context,
     device_id: str,
     duration: float = typer.Option(10.0, "--duration", help="Observation duration in seconds."),
-    sources: str = typer.Option("ssh,serial,metrics", "--sources", help="Comma separated sources."),
+    sources: str | None = typer.Option(
+        None, "--sources", help="Comma-separated sources. Defaults to configured resources."
+    ),
     lock_timeout: float = typer.Option(
         30.0, "--lock-timeout", help="Seconds to wait for exclusive device access."
     ),
@@ -301,7 +370,10 @@ def observe(
     try:
         report = asyncio.run(
             _manager(state).observe(
-                device_id, duration, _parse_sources(sources), lock_timeout=lock_timeout
+                device_id,
+                duration,
+                _parse_sources(sources) if sources is not None else None,
+                lock_timeout=lock_timeout,
             )
         )
     except (
@@ -316,6 +388,20 @@ def observe(
         typer.echo(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))
     else:
         _print_report(report, state.artifacts)
+    if report.status == "failed":
+        raise typer.Exit(1)
+
+
+@serial_app.command("monitor")
+def serial_monitor(
+    ctx: typer.Context,
+    device_id: str,
+    duration: float = typer.Option(10.0, "--duration"),
+    lock_timeout: float = typer.Option(30.0, "--lock-timeout"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Capture the serial stream for a bounded duration and report its evidence."""
+    observe(ctx, device_id, duration, "serial", lock_timeout, as_json)
 
 
 @observation_app.command("list")
@@ -357,7 +443,7 @@ def observation_report(
     state = _state(ctx)
     try:
         if markdown or not as_json:
-            path = state.artifacts / observation_id / "report.md"
+            path = finalized_run(state.artifacts, observation_id) / "report.md"
             if not path.exists():
                 raise EvidenceError(f"observation {observation_id!r} has no Markdown report")
             typer.echo(path.read_text(encoding="utf-8"))
@@ -378,12 +464,29 @@ def _format_event(event: DeviceEvent) -> str:
     )
 
 
+def _timestamp(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        _fail("expected ISO 8601 date and time with a timezone", 2)
+    if timestamp.utcoffset() is None:
+        _fail("timeline timestamps must include a timezone (Z or UTC offset)", 2)
+    return timestamp
+
+
 @observation_app.command("timeline")
 def observation_timeline(
     ctx: typer.Context,
     observation_id: str,
     source: str | None = typer.Option(None, "--source"),
     event_type: str | None = typer.Option(None, "--event-type"),
+    severity: Severity | None = typer.Option(None, "--severity"),
+    start: str | None = typer.Option(
+        None, "--start", help="Inclusive ISO 8601 time with timezone."
+    ),
+    end: str | None = typer.Option(None, "--end", help="Inclusive ISO 8601 time with timezone."),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Print the ordered event timeline of one observation."""
@@ -392,12 +495,15 @@ def observation_timeline(
         events = load_events(state.artifacts, observation_id)
     except EvidenceError as exc:
         _fail(str(exc))
-    if not events and not (state.artifacts / observation_id).exists():
-        _fail(f"observation {observation_id!r} not found under {state.artifacts}")
     timeline = Timeline()
     for event in events:
         timeline.add(event)
-    selected = timeline.filter(source=source, event_type=event_type)
+    lower, upper = _timestamp(start), _timestamp(end)
+    if lower and upper and upper < lower:
+        _fail("--end must not be earlier than --start", 2)
+    selected = timeline.filter(
+        source=source, event_type=event_type, severity=severity, start=lower, end=upper
+    )
     if as_json:
         typer.echo(
             json.dumps(
@@ -409,21 +515,45 @@ def observation_timeline(
         typer.echo(_format_event(event))
 
 
+@observation_app.command("verify")
+def observation_verify(
+    ctx: typer.Context,
+    observation_id: str,
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Verify the file inventory, byte counts, and SHA256 values against the manifest."""
+    try:
+        manifest = verify_evidence(_state(ctx).artifacts, observation_id)
+    except EvidenceError as exc:
+        if as_json:
+            typer.echo(
+                json.dumps({"observation_id": observation_id, "valid": False, "error": str(exc)})
+            )
+            raise typer.Exit(1) from exc
+        _fail(str(exc))
+    result = {
+        "observation_id": observation_id,
+        "valid": True,
+        "files": len(manifest.files),
+        "size_bytes": sum(item.size_bytes for item in manifest.files),
+        "collection_errors": len(manifest.errors),
+    }
+    if as_json:
+        typer.echo(json.dumps(result))
+    else:
+        typer.echo(
+            f"Verified {result['files']} files ({result['size_bytes']} bytes). "
+            f"Collection errors: {result['collection_errors']}."
+        )
+
+
 @observation_app.command("export")
 def observation_export(ctx: typer.Context, observation_id: str) -> None:
-    """Export the evidence directory of one observation as a zip archive."""
-    state = _state(ctx)
-    run_dir = state.artifacts / observation_id
-    if not run_dir.is_dir():
-        _fail(f"observation {observation_id!r} not found under {state.artifacts}")
-    archive = state.artifacts / f"{observation_id}.zip"
+    """Verify evidence while exporting a single observation as a ZIP archive."""
     try:
-        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-            for path in sorted(run_dir.rglob("*")):
-                if path.is_file():
-                    bundle.write(path, arcname=f"{observation_id}/{path.relative_to(run_dir)}")
-    except OSError as exc:
-        _fail(f"cannot export {observation_id!r}: {exc}")
+        archive = export_evidence(_state(ctx).artifacts, observation_id)
+    except EvidenceError as exc:
+        _fail(str(exc))
     typer.echo(str(archive))
 
 

@@ -32,7 +32,14 @@ async def test_console_observation_is_read_only_and_complete(tmp_path: Path) -> 
         pytest.skip("configs/devices.local.yaml not present")
     registry = DeviceRegistry.from_file(LOCAL_CONFIG)
     manager = ObservationManager(registry, tmp_path / "artifacts")
-    for device in registry.all():
+    consoles = [
+        device
+        for device in registry.all()
+        if device.device_type in {"serial-console", "telnet-console"}
+    ]
+    if not consoles:
+        pytest.skip("no serial consoles configured")
+    for device in consoles:
         report = await manager.observe(device.id, 2.0, ["serial"], lock_timeout=5.0)
         assert report.status in {"completed", "partial"}, report.summary
         coverage = {item.source: item for item in report.coverage}

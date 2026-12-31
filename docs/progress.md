@@ -2,6 +2,88 @@
 
 每次更新记录：日期、阶段、完成项、测试命令和结果、未完成项、阻塞、下一步。
 
+## 2026-12-30 — Phase 1 双通道驱动与 Phase 2 证据校验
+
+- 新增 composite 设备，可在同一运行中分别连接 SSH 和本地串口或 Telnet 控制台。
+  资源锁按端点生效。任一通道握手慢、认证失败或断开时，其余通道继续采集。
+- 记录各来源采集窗口和共同覆盖时长 overlap_seconds。两路各自采集成功但无重叠时报告 partial。
+  SSH 和串口按行拼接，事件标出原始字节位置。相同检测器可引用两路证据。
+- 时间线支持严重度和带时区的时间范围。新增 observation verify。
+  导出按清单流式核验大小及 SHA256，校验失败保留上次导出。
+  设计见 [ADR 0005](adr/0005-multi-source-observation.md)。
+- macOS arm64，Python 3.11.8 与 3.12.3 分别运行
+  `python -m pytest -q -W error`，均为 **120 passed, 1 skipped**。
+  首轮严格检查暴露了测试子进程管道未关闭及模拟控制台清理问题，已修复并复测。
+  两个环境的 uv pip check 和 mypy 均通过。Ruff 检查与格式检查通过，共 38 个 Python 文件。
+  双通道示例通过 device validate，三个 Mock 场景通过 CLI 回读、证据及 ZIP 校验。
+- 本轮只使用本机回环服务和伪终端，真实硬件测试关闭。原生 Windows、真实设备联调和交互终端待验证或实现。
+  后续补充存储容量限制、日志轮转及导出脱敏。
+
+## 2026-12-30 — Phase 1 AsyncSSH 与只读日志观察
+
+### 完成项
+
+- 新增 `device_type: ssh`、严格的 SSHConfig 与 SSHDriver。使用 AsyncSSH 2.25.0，
+  主机密钥必须匹配本地 known_hosts。配置通过环境变量引用密钥文件路径，不在 YAML 中保存私钥。
+  接入设备健康检查、白名单命令执行、命令日志流和只读 SFTP 追加采集。
+- SSH 采集保存原始字节，事件包含原始文件偏移和长度。处理分片、非 UTF-8 输入、末尾无换行、
+  意外断线和取消。未指定来源时默认采集设备已声明的受支持来源。连接失败现在保存 failed 报告。
+- README 增加虚构 SSH 示例。依赖、权限与行为说明见 [ADR 0004](adr/0004-ssh-observation.md)。
+  硬件串口测试只选择本地串口及 Telnet 控制台，不连接 SSH 设备。
+
+### 实际验证
+
+- macOS arm64，Python 3.11.8 和 3.12.3 两个临时环境分别执行
+  `uv pip install --offline -e .`、`uv pip check`、`python -m pytest -q` 和
+  `mypy --python-executable <环境中的 Python>`。两个环境均为 **94 passed, 1 skipped**，
+  依赖检查通过，mypy 检查 20 个源文件通过。硬件测试保持关闭。
+- `ruff check src tests`、`ruff format --check src tests` 通过，共 36 个 Python 文件。
+  额外检查 SSH 测试文件时发现共享配置夹具的类型推断问题，补充类型注解后通过。
+- `python -m pytest tests/integration/test_ssh.py -W error -q` 在 Python 3.12 上 26 项通过。
+  使用本地回环服务和临时密钥，覆盖身份拒绝、握手超时、执行超时、白名单、退出码、日志断线、
+  取消重连、SFTP 和 CLI 报告回读。测试服务只返回合成数据。
+- 验证 README 两份 YAML 的 device validate，复跑三个 Mock 场景的 CLI、时间线、原始证据 SHA256 和 ZIP 校验，
+  并在两个环境运行 `serial monitor mock-nvr`。执行 `git diff --check` 通过。
+
+### 未验证与下一步
+
+未连接真实 SSH、COM 或 Telnet 设备，未在原生 Windows 执行。后续优先验证 SSH 与串口在同一设备上的
+联合采集和失败隔离，再补交互终端及 Windows 回归。当前 SFTP 只跟踪同一文件句柄，不处理轮转。
+
+## 2026-12-30 — 观察结果修复与 Phase 1 本地串口
+
+本轮环境为 macOS arm64，临时虚拟环境分别使用 Python 3.11.8、3.12.3。
+检查起点为 `1fe21fd`。设计与依赖依据见 [ADR 0003](adr/0003-serial-and-evidence.md)。
+
+### 复现与修复
+
+- Mock 正常场景三源各有 10 条事件，原报告计数为 30、29、28。改为事件成功写盘后按来源计数，
+  重新运行得到 10、10、10。取消报告保留已采集数量。
+- 模拟事件文件写入失败，修复前仍显示 completed。现将失败归入对应来源，不让检测器引用未落盘事件。
+  检测器或断开异常可使运行降级。空流、驱动超时与正常截止分开处理。全源失败返回报告和退出码 1。
+- 清单在最后原子发布。清单未写完的目录不能作为完成报告读取。观察的两层锁共用等待时限，
+  健康检查及 exec 同样获取设备文件锁。
+- 新增 serial-console、serial list --local 与 serial monitor。使用 POSIX 伪终端进行二进制读写、
+  端口独占、无数据、异常检测及取消后重连测试，使用模拟异常验证断线处理。没有向实体设备发送数据。
+- 补充 README 原生 Windows PowerShell 步骤，待目标系统实际执行。
+
+### 实际验证
+
+- 两个 Python 环境均以 `uv pip install -e .` 安装，`uv pip check` 通过。
+  初次安装开发依赖时 mypy 下载超时，改用已安装的 mypy 1.19.1，分别指定目标虚拟环境解释器。
+- 两个环境执行 `python -m pytest -q` 均为 **68 passed, 1 skipped**，跳过 hardware。
+  `mypy --python-executable <环境中的 Python>` 均通过，检查 19 个源文件。
+- `ruff check src tests` 与 `ruff format --check src tests` 通过，共 34 个 Python 文件。
+- 实际执行 device list、observe、observation list/report/timeline/export、serial monitor。
+  正常、内核 panic、进程崩溃场景分别返回 completed、partial、completed。后两者各有一条对应 finding。
+  逐项核对三次运行的来源计数、事件顺序、证据引用、每次 7 个文件的大小和 SHA256 以及 ZIP 完整性。
+  仅请求未支持的 web 来源时验证返回 failed 和退出码 1。
+
+### 剩余工作
+
+原生 Windows、实体 COM 与真实拔插测试未执行。下一步优先通过本地测试服务实现 AsyncSSH 和主机身份校验，
+继续复用现有观察与锁接口。真实设备配置、操作授权和凭据均不从 Mock 推断。
+
 ## 2026-12-30 — 跨进程设备独占、Coverage 语义与真实设备测试开关
 
 ### 完成项

@@ -191,3 +191,96 @@ async def test_device_busy_when_lock_is_held_by_another_process(
 
     report = await manager.observe("mock-nvr", 0.2, ["ssh"], lock_timeout=1.0)
     assert report.status == "completed"
+
+
+async def test_counts_are_per_source_even_if_one_stream_is_empty(
+    manager: ObservationManager, artifacts: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Empty(Collector):
+        source = "serial"
+
+        async def _run(self, ctx: CollectionContext, deadline: float) -> str | None:
+            await asyncio.sleep(0.08)
+            return "stream ended before deadline"
+
+    monkeypatch.setitem(COLLECTORS, "serial", Empty)
+    report = await manager.observe("mock-nvr", 0.2, ["ssh", "serial", "metrics"])
+    events = load_events(artifacts, report.observation_id)
+    assert report.sources["serial"] == SourceStatus.UNAVAILABLE
+    for entry in report.coverage:
+        assert entry.events == sum(e.source == entry.source for e in events)
+
+
+async def test_failed_event_write_cannot_produce_success_or_untraceable_findings(
+    manager: ObservationManager, artifacts: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from device_studio.observation.evidence import EvidenceError, EvidenceStore
+
+    def fail(*args: object) -> None:
+        raise EvidenceError("events unavailable")
+
+    monkeypatch.setattr(EvidenceStore, "append_event", fail)
+    report = await manager.observe("mock-nvr-crash", 0.2, ["serial"])
+    assert report.status == "failed"
+    assert report.coverage[0].events == 0
+    assert not report.findings
+    assert "events unavailable" in report.summary
+    assert not load_events(artifacts, report.observation_id)
+
+
+async def test_detector_failure_degrades_run(
+    manager: ObservationManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from device_studio.observation.detectors import KernelPanicDetector
+
+    def fail(*args: object) -> None:
+        raise RuntimeError("broken detector")
+
+    monkeypatch.setattr(KernelPanicDetector, "_match", fail)
+    report = await manager.observe("mock-nvr", 0.1, ["serial"])
+    assert report.status == "partial"
+    assert "manifest.json" in report.summary
+    assert "must not be treated as a pass" in report.summary
+
+
+async def test_local_lock_timeout_and_independent_devices(manager: ObservationManager) -> None:
+    from device_studio.core.locks import DeviceBusyError
+
+    async with manager._resource_locks.hold("mock-nvr", 0):
+        with pytest.raises(DeviceBusyError):
+            await manager.observe("mock-nvr", 0.1, ["ssh"], lock_timeout=0.02)
+        other = await manager.observe("mock-nvr-crash", 0.2, ["serial"], lock_timeout=0)
+        assert other.findings[0].event_type == "kernel_panic"
+    report = await manager.observe("mock-nvr", 0.1, ["ssh"], lock_timeout=0)
+    assert report.status == "completed"
+
+
+async def test_driver_timeout_does_not_count_as_normal_deadline(
+    manager: ObservationManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from device_studio.core.mock_driver import MockDriver
+
+    async def stalled(self: MockDriver):
+        yield b"boot"
+        raise TimeoutError("driver timeout")
+
+    monkeypatch.setattr(MockDriver, "stream_serial", stalled)
+    report = await manager.observe("mock-nvr", 1.0, ["serial"])
+    assert report.status == "partial"
+    assert "driver timeout" in report.summary
+
+
+async def test_two_devices_collect_concurrently_with_separate_evidence(
+    manager: ObservationManager, artifacts: Path
+) -> None:
+    healthy, crash = await asyncio.gather(
+        manager.observe("mock-nvr", 0.3, ["serial"]),
+        manager.observe("mock-nvr-crash", 0.3, ["serial"]),
+    )
+    assert max(healthy.started_at, crash.started_at) < min(healthy.finished_at, crash.finished_at)
+    assert healthy.findings == []
+    assert crash.findings[0].event_type == "kernel_panic"
+    for report in (healthy, crash):
+        events = load_events(artifacts, report.observation_id)
+        assert {event.device_id for event in events} == {report.device_id}
+        assert len(events) == report.coverage[0].events

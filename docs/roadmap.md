@@ -1,23 +1,26 @@
 # Roadmap
 
-- [ ] Phase 0：工程基础、Mock Driver、CLI。
-  - [x] 工程骨架、依赖、Pydantic 模型、Mock Driver、CLI、pytest/Ruff/mypy（WSL2 + Python 3.14 验证）
-  - [ ] 原生 Windows 10/11 安装说明与实际验证（SPEC 目标平台）
-- [ ] Phase 1：Device Core、SSH、Serial、资源锁。
-  - [x] Mock SSH/Serial 路径、进程内设备独占锁
-  - [x] 真实 telnet 串口控制台驱动与只读观察（实验室设备验证）
-  - [x] 跨进程文件锁设备独占、`--lock-timeout`、真实设备只读集成测试开关
-  - [ ] 真实 AsyncSSH / pySerial 驱动、SSH 主机身份校验、串口独占与断线检测
-- [ ] Phase 2：Observation Engine、事件、检测器、时间线、证据与报告。
-  - [x] 多源并行 Collector、EventBus、Detector、Timeline、Evidence Store、JSON/Markdown 报告
-  - [x] 部分失败隔离、取消、资源释放、manifest SHA256
-  - [x] Coverage 语义：流提前结束 → PARTIAL / UNAVAILABLE
-  - [ ] 检测器阈值真实场景校准、SQLite 运行索引（按需）
-- [ ] Phase 3：Browser Observation 与本地测试页面。
-- [ ] Phase 4：Video Observation。
-- [ ] Phase 5：Firmware 与 Test Engine。
-- [ ] Phase 6：REST/MCP。
-- [ ] Phase 7：Web UI。
+正式 MVP 包含 Phase 0–3。验收标准见 [SPEC](../SPEC.md)。当前已实现 Mock 纵向闭环，正在推进 Phase 1 与 Phase 2。
 
-当前任务：Phase 0 + Phase 1/2 Mock 最小纵向闭环已完成（WSL2 验证）；
-正式 MVP 为 Phase 0–3。每阶段验收标准见 SPEC.md。
+- [ ] Phase 0 工程基础与 CLI
+  - [x] 项目骨架、模型、Mock Driver、CLI、测试和静态检查
+  - [x] Windows PowerShell 安装说明，macOS Python 3.11/3.12 和 WSL2 Python 3.14 分别有验证记录
+  - [ ] 原生 Windows 10/11 安装、路径、编码及回归验证
+- [ ] Phase 1 设备与驱动
+  - [x] YAML 设备注册表、驱动注册、进程内与跨进程设备锁、锁等待超时、多设备隔离
+  - [x] Telnet 串口控制台只读采集、硬件测试开关
+  - [x] pySerial 本地串口枚举、配置、读写接口、限时采集、虚拟端口独占与释放测试
+  - [ ] Windows COM、真实拔插与串口参数验证，经授权后执行
+  - [x] AsyncSSH 连接、主机身份校验、外部凭据引用、命令白名单、超时、日志流与只读 SFTP（回环验证）
+  - [x] 同设备 AsyncSSH 与 pySerial / Telnet 联合采集、端点独占、按来源选择连接及健康检查（本机模拟验证）
+  - [ ] SSH 交互终端、获准实体设备联合观察及原生 Windows 验证
+- [ ] Phase 2 Observation Engine
+  - [x] 三源并行采集、标准化、事件总线、四类检测器、时间线、SHA256 证据清单、报告和导出
+  - [x] 各来源独立计数、提前结束及空流降级、取消清理、写入异常与订阅者失败处理
+  - [x] 通道独立连接与故障隔离、覆盖时间、串口分片拼接、跨来源证据引用、时间线筛选及导出校验
+  - [ ] 校准检测阈值、设备时钟偏差、容量与保留策略、导出脱敏，按需评估 SQLite 索引
+- [ ] Phase 3 Browser Observation 与本地测试页面
+- [ ] Phase 4 Video Observation
+- [ ] Phase 5 Firmware 与 Test Engine
+- [ ] Phase 6 REST/MCP
+- [ ] Phase 7 Web UI

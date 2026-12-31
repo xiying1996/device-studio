@@ -1,0 +1,30 @@
+# Fictional endpoints. Validate only. Use approved values in devices.local.yaml.
+schema_version: "1.0"
+devices:
+  - id: example-dual
+    name: Example SSH and serial console
+    device_type: composite
+    profile: local
+    capabilities: [logs.collect, serial.read]
+    resources:
+      - id: system-logs
+        type: ssh
+        driver: ssh
+        config:
+          host: example.invalid
+          port: 22
+          username: example-reader
+          known_hosts: /example/known_hosts
+          credential_ref: env:DEVICE_STUDIO_SSH_KEY_EXAMPLE
+          connect_timeout: 5
+          command_timeout: 10
+          sftp_log_path: /example/service.log
+      - id: console
+        type: serial
+        driver: serial-console
+        config:
+          port: EXAMPLE-PORT
+          baudrate: 115200
+          parity: N
+          bytesize: 8
+          stopbits: 1

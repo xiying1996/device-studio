@@ -29,12 +29,22 @@ class Detector(ABC):
 
     def __init__(self) -> None:
         self.findings: list[Finding] = []
+        self._matched_sources: set[str] = set()
 
     async def handle(self, event: DeviceEvent) -> None:
-        if self.findings:
+        if event.source in self._matched_sources:
             return
         reason = self._match(event)
         if reason is None:
+            return
+        self._matched_sources.add(event.source)
+        if self.findings:
+            # Preserve one example from each source without inferring causality.
+            finding = self.findings[0]
+            finding.event_ids.append(event.event_id)
+            finding.evidence_refs = list(
+                dict.fromkeys([*finding.evidence_refs, *event.artifact_refs])
+            )
             return
         self.findings.append(
             Finding(

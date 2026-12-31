@@ -1,12 +1,13 @@
 """Observation manager: runs a complete multi-source observation and stores evidence."""
 
 import asyncio
+import math
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from device_studio.core.driver import Driver
 from device_studio.core.locks import DEFAULT_LOCK_TIMEOUT, DeviceLocks
 from device_studio.core.models import (
     Coverage,
@@ -48,11 +49,7 @@ class ObservationManager:
         self.devices = devices
         self.artifacts_root = artifacts_root
         self.drivers = drivers or DriverRegistry.default()
-        self._locks: dict[str, asyncio.Lock] = {}
         self._resource_locks = DeviceLocks(artifacts_root / ".locks")
-
-    def _lock(self, device_id: str) -> asyncio.Lock:
-        return self._locks.setdefault(device_id, asyncio.Lock())
 
     async def observe(
         self,
@@ -61,15 +58,18 @@ class ObservationManager:
         sources: list[str] | None = None,
         lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
     ) -> ObservationReport:
-        if duration_seconds <= 0:
+        if not math.isfinite(lock_timeout) or lock_timeout < 0:
+            raise ObservationError("lock_timeout must be finite and non-negative")
+        if not math.isfinite(duration_seconds) or duration_seconds <= 0:
             raise ObservationError("duration_seconds must be greater than 0")
-        requested = [source.strip().lower() for source in (sources or ["ssh", "serial", "metrics"])]
+        device = self.devices.get(device_id)
+        resources = device.resource_types()
+        if sources is None:
+            sources = [s for s, resource in SOURCE_RESOURCE_TYPE.items() if resource in resources]
+        requested = [source.strip().lower() for source in sources]
         requested = [source for source in dict.fromkeys(requested) if source]
         if not requested:
             raise ObservationError("at least one source is required")
-
-        device = self.devices.get(device_id)
-        driver = self.drivers.create(device)
 
         loop = asyncio.get_running_loop()
         bus = EventBus()
@@ -77,107 +77,106 @@ class ObservationManager:
         detector_instances: list[Detector] = [cls() for cls in DEFAULT_DETECTORS]
 
         coverage: dict[str, Coverage] = {}
-        tasks: list[asyncio.Task[Coverage]] = []
-        cancelled = False
+        active: list[str] = []
+        for source in requested:
+            detail = None
+            if source not in COLLECTORS:
+                detail = f"unknown source {source!r}; supported: {', '.join(sorted(COLLECTORS))}"
+            elif (required := SOURCE_RESOURCE_TYPE.get(source)) and required not in resources:
+                detail = f"device {device.id} has no {required!r} resource"
+            else:
+                active.append(source)
+            coverage[source] = Coverage(
+                source=source, status=SourceStatus.UNAVAILABLE, detail=detail
+            )
+
+        drivers = self.drivers.for_resources(device, {SOURCE_RESOURCE_TYPE[s] for s in active})
+        counts: Counter[str] = Counter()
         cancelled_exc: asyncio.CancelledError | None = None
 
-        async with self._lock(device_id):
-            file_lock = await self._resource_locks.acquire(device_id, lock_timeout)
+        lock_deadline = loop.time() + lock_timeout
+        async with self._resource_locks.hold(device_id, lock_timeout):
+            observation_id = new_observation_id()
+            store = EvidenceStore(self.artifacts_root, observation_id, device.id)
+
+            async def on_event(event: DeviceEvent) -> None:
+                timeline.add(event)
+
+            bus.subscribe(on_event)
+            for detector in detector_instances:
+                bus.subscribe(detector.handle)
+
+            started_at = datetime.now(UTC)
+            started_monotonic = loop.time()
             try:
-                observation_id = new_observation_id()
-                store = EvidenceStore(self.artifacts_root, observation_id, device.id)
-
-                async def persist_event(event: DeviceEvent) -> None:
-                    store.append_event(event)
-
-                async def on_event(event: DeviceEvent) -> None:
-                    timeline.add(event)
-
-                bus.subscribe(persist_event)
-                bus.subscribe(on_event)
-                for detector in detector_instances:
-                    bus.subscribe(detector.handle)
-
-                try:
-                    await driver.connect()
-                except Exception as exc:
-                    raise ObservationError(f"cannot connect to {device_id}: {exc}") from exc
-                started_at = datetime.now(UTC)
-                started_monotonic = loop.time()
-                ctx = CollectionContext(
-                    run_id=observation_id,
-                    device=device,
-                    driver=driver,
-                    bus=bus,
-                    store=store,
-                    started_at=started_at,
-                    started_monotonic=started_monotonic,
-                )
-                try:
-                    for source in requested:
-                        if source not in COLLECTORS:
-                            coverage[source] = Coverage(
-                                source=source,
-                                status=SourceStatus.UNAVAILABLE,
-                                detail=(
-                                    f"unknown source {source!r}; "
-                                    f"supported: {', '.join(sorted(COLLECTORS))}"
-                                ),
-                            )
-                            continue
-                        required = SOURCE_RESOURCE_TYPE.get(source)
-                        if required is not None and required not in device.resource_types():
-                            coverage[source] = Coverage(
-                                source=source,
-                                status=SourceStatus.UNAVAILABLE,
-                                detail=f"device {device.id} has no {required!r} resource",
-                            )
-                            continue
-                        coverage[source] = Coverage(
-                            source=source,
-                            status=SourceStatus.UNAVAILABLE,
-                            detail="not started",
+                async with asyncio.TaskGroup() as group:
+                    for driver in drivers:
+                        sources_for_driver = [
+                            s
+                            for s in active
+                            if SOURCE_RESOURCE_TYPE[s] in driver.device.resource_types()
+                        ]
+                        ctx = CollectionContext(
+                            run_id=observation_id,
+                            device=device,
+                            driver=driver,
+                            bus=bus,
+                            store=store,
+                            started_at=started_at,
+                            started_monotonic=started_monotonic,
+                            counts=counts,
                         )
-                        collector = COLLECTORS[source]()
-                        tasks.append(
-                            asyncio.create_task(
-                                collector.collect(ctx, started_monotonic + duration_seconds)
+                        group.create_task(
+                            self._collect_channel(
+                                ctx, sources_for_driver, duration_seconds, lock_deadline, coverage
                             )
                         )
-                    results = await asyncio.gather(*tasks, return_exceptions=True)
-                    for result in results:
-                        if isinstance(result, Coverage):
-                            coverage[result.source] = result
-                        elif isinstance(result, BaseException):
-                            store.record_error(f"collector task failed: {result!r}")
-                    for handler, message in bus.errors:
-                        store.record_error(f"subscriber {handler}: {message}")
-                except asyncio.CancelledError as exc:
-                    cancelled = True
-                    cancelled_exc = exc
-                    for task in tasks:
-                        task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                finally:
-                    await self._safe_disconnect(driver, store)
+            except asyncio.CancelledError as exc:
+                cancelled_exc = exc
+                for source in active:
+                    item = coverage[source]
+                    if item.status == SourceStatus.UNAVAILABLE and item.detail is None:
+                        item.events = counts[source]
+                        item.status = (
+                            SourceStatus.PARTIAL if item.events else SourceStatus.UNAVAILABLE
+                        )
+                        item.detail = "collection cancelled"
             finally:
-                file_lock.release()
+                for handler, message in bus.errors:
+                    store.record_error(f"subscriber {handler}: {message}")
 
         elapsed = loop.time() - started_monotonic
         findings: list[Finding] = [
             finding for det in detector_instances for finding in det.findings
         ]
         ordered_coverage = [coverage[source] for source in requested]
-        status = self._overall_status(ordered_coverage, elapsed, cancelled)
+        status = self._overall_status(ordered_coverage, elapsed, cancelled_exc is not None)
+        if status == "completed" and store.errors:
+            status = "partial"
+        overlap = self._overlap(ordered_coverage)
+        if overlap == 0 and status == "completed":
+            status = "partial"
+        summary = self._summary(status, ordered_coverage, findings, counts.total())
+        if overlap == 0:
+            summary += " No shared collection window across all requested sources."
+            if all(item.status is SourceStatus.AVAILABLE for item in ordered_coverage):
+                summary += " This run must not be treated as a pass."
+        if store.errors:
+            summary += " Errors recorded in manifest.json."
+            if overlap != 0 and all(
+                item.status is SourceStatus.AVAILABLE for item in ordered_coverage
+            ):
+                summary += " This run must not be treated as a pass."
         report = ObservationReport(
             observation_id=observation_id,
             device_id=device.id,
             status=status,
             duration_seconds=round(elapsed, 3),
+            overlap_seconds=overlap,
             started_at=started_at,
             finished_at=datetime.now(UTC),
             coverage=ordered_coverage,
-            summary=self._summary(status, ordered_coverage, findings, ctx.events_emitted),
+            summary=summary,
             findings=findings,
             artifacts=store.written_files(),
         )
@@ -187,12 +186,72 @@ class ObservationManager:
             raise cancelled_exc
         return report
 
-    @staticmethod
-    async def _safe_disconnect(driver: Driver, store: EvidenceStore) -> None:
+    async def _collect_channel(
+        self,
+        ctx: CollectionContext,
+        sources: list[str],
+        duration: float,
+        lock_deadline: float,
+        coverage: dict[str, Coverage],
+    ) -> None:
+        """Let each transport start collecting as soon as it connects."""
+        loop = asyncio.get_running_loop()
+        driver = ctx.driver
+        for source in sources:
+            resource = driver.device.resource(SOURCE_RESOURCE_TYPE[source])
+            coverage[source].resource_id = resource.id if resource else None
+            coverage[source].driver = type(driver).__name__
+
+        async def collect(source: str, start: float) -> None:
+            item = coverage[source]
+            item.start_offset_seconds = round(start - ctx.started_monotonic, 6)
+            try:
+                result = await COLLECTORS[source]().collect(ctx, start + duration)
+                item.status = result.status
+                item.collector = result.collector
+                item.detail = result.detail
+            except Exception as exc:
+                item.detail = f"collector {source} failed: {exc}"
+                ctx.store.record_error(item.detail)
+                if ctx.counts[source]:
+                    item.status = SourceStatus.PARTIAL
+            finally:
+                item.events = ctx.counts[source]
+                item.duration_seconds = round(loop.time() - start, 6)
+
+        remaining = max(0.0, lock_deadline - loop.time())
         try:
-            await driver.disconnect()
-        except Exception as exc:  # noqa: BLE001 - disconnect must not mask the run result
-            store.record_error(f"disconnect failed: {type(exc).__name__}: {exc}")
+            async with self._resource_locks.hold_channel(driver.device, remaining):
+                try:
+                    await driver.connect()
+                    start = loop.time()
+                    async with asyncio.TaskGroup() as group:
+                        for source in sources:
+                            group.create_task(collect(source, start))
+                finally:
+                    try:
+                        await driver.disconnect()
+                    except Exception as exc:
+                        ctx.store.record_error(f"disconnect {sources} failed: {exc}")
+        except Exception as exc:
+            message = f"cannot connect to {ctx.device.id} ({', '.join(sources)}): {exc}"
+            ctx.store.record_error(message)
+            for source in sources:
+                coverage[source].detail = message
+
+    @staticmethod
+    def _overlap(coverage: list[Coverage]) -> float | None:
+        """Intersection of collector lifetimes, not evidence of continuous traffic."""
+        if len(coverage) < 2:
+            return None
+        starts, ends = [], []
+        for item in coverage:
+            start, length = item.start_offset_seconds, item.duration_seconds
+            if start is None or length is None or item.status is SourceStatus.UNAVAILABLE:
+                return 0.0
+            starts.append(start)
+            ends.append(start + length)
+        return round(max(0.0, min(ends) - max(starts)), 6)
 
     @staticmethod
     def _overall_status(
@@ -219,7 +278,7 @@ class ObservationManager:
             f"Observation {status}: {total_events} event(s) collected, "
             f"{len(findings)} candidate finding(s)."
         ]
-        if not findings:
+        if not findings and total_events and status == "completed":
             parts.append("No candidate anomaly was detected in the available sources.")
         for item in coverage:
             if item.status is not SourceStatus.AVAILABLE:

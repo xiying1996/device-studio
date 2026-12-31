@@ -157,3 +157,66 @@ def test_observe_reports_busy_device(config_file: Path, artifacts: Path) -> None
         process.wait()
     assert result.exit_code == 1
     assert "locked by another process or observation" in result.output
+
+
+def test_failed_observation_exits_nonzero_with_report(config_file: Path, artifacts: Path) -> None:
+    result = runner.invoke(
+        app, [*_base(config_file, artifacts), "observe", "mock-nvr", "--sources", "web", "--json"]
+    )
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["status"] == "failed"
+
+
+def test_local_list_does_not_open_ports_or_require_config(monkeypatch, tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from serial.tools import list_ports
+
+    monkeypatch.setattr(list_ports, "comports", lambda: [SimpleNamespace(device="FAKE1")])
+    result = runner.invoke(
+        app, ["-c", str(tmp_path / "missing.yaml"), "serial", "list", "--local", "--json"]
+    )
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == [{"port": "FAKE1"}]
+
+
+def test_monitor_only_collects_serial(config_file: Path, artifacts: Path) -> None:
+    result = runner.invoke(
+        app,
+        [
+            *_base(config_file, artifacts),
+            "serial",
+            "monitor",
+            "mock-nvr",
+            "--duration",
+            "0.15",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0
+    report = json.loads(result.stdout)
+    assert [item["source"] for item in report["coverage"]] == ["serial"]
+    assert "serial/raw.bin" in report["artifacts"]
+
+
+def test_verify_cli_distinguishes_integrity_from_collection_status(
+    config_file: Path, artifacts: Path
+) -> None:
+    base = _base(config_file, artifacts)
+    result = runner.invoke(app, [*base, "observe", "mock-nvr", "--sources", "web", "--json"])
+    assert result.exit_code == 1
+    report = json.loads(result.stdout)
+    assert report["status"] == "failed"
+    rid = report["observation_id"]
+    args = [*base, "observation", "verify", rid, "--json"]
+    verified = runner.invoke(app, args)
+    assert verified.exit_code == 0
+    assert json.loads(verified.stdout)["valid"] is True
+    (artifacts / rid / "report.json").write_text("modified")
+    invalid = runner.invoke(app, args)
+    assert invalid.exit_code == 1
+    assert json.loads(invalid.stdout)["valid"] is False
+    assert "report.json" in json.loads(invalid.stdout)["error"]
+    refused = runner.invoke(app, [*base, "observation", "export", rid])
+    assert refused.exit_code == 1
+    assert not (artifacts / f"{rid}.zip").exists()

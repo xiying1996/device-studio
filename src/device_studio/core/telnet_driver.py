@@ -9,13 +9,30 @@ only the telnet protocol layer.
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from .driver import Driver, DriverError, ExecResult
 from .models import Device
 
 IAC = 0xFF
 DONT, DO, WONT, WILL, SB, SE = 0xFE, 0xFD, 0xFC, 0xFB, 0xFA, 0xF0
+
+
+class TelnetConfig(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        str_strip_whitespace=True,
+        allow_inf_nan=False,
+        hide_input_in_errors=True,
+    )
+
+    host: str = Field(min_length=1)
+    port: int = Field(ge=1, le=65535)
+    connect_timeout: float = Field(default=5.0, gt=0)
+    probe_newline: bool = False
 
 
 class TelnetFilter:
@@ -97,6 +114,7 @@ class TelnetConsoleDriver(Driver):
         self._reader, self._writer = await asyncio.wait_for(
             asyncio.open_connection(host, port), timeout=timeout
         )
+        self._filter = TelnetFilter()
         self._closed = False
 
     async def connect(self) -> None:
@@ -117,12 +135,18 @@ class TelnetConsoleDriver(Driver):
                 await writer.wait_closed()
 
     async def health_check(self) -> bool:
-        return self._writer is not None and not self._closed
+        return (
+            self._writer is not None
+            and not self._writer.is_closing()
+            and self._reader is not None
+            and not self._reader.at_eof()
+            and not self._closed
+        )
 
     async def exec_command(self, command: str) -> ExecResult:
         raise DriverError("telnet console driver does not support structured exec")
 
-    async def stream_serial(self) -> AsyncIterator[bytes]:
+    async def stream_serial(self) -> AsyncGenerator[bytes, None]:
         reader = self._reader
         if reader is None:
             raise DriverError("telnet console is not connected")
